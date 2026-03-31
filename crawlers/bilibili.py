@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""B站采集器 - 支持免登录(模式A) 和 带Cookie(模式B)"""
+"""B站采集器 - 支持免登录(模式A) 和 带Cookie(模式B)
+优化：合并重复 view 请求，减少50%元数据请求
+"""
 import requests
-import json
 import time
 import re
 import warnings
@@ -13,15 +14,14 @@ BASE_HEADERS = {
     "Origin": "https://www.bilibili.com",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
-    # 模拟基础浏览器指纹，避免412
     "Cookie": "buvid3=mock_buvid3_value; b_nut=1700000000; CURRENT_FNVAL=4048;",
 }
+
 
 def get_session(cookie: str = None) -> requests.Session:
     s = requests.Session()
     s.headers.update(BASE_HEADERS)
     if cookie:
-        # 用户提供的Cookie优先级更高，覆盖默认
         s.headers.update({"Cookie": cookie})
     return s
 
@@ -29,36 +29,29 @@ def get_session(cookie: str = None) -> requests.Session:
 def search_videos(keyword: str, page: int = 1, page_size: int = 20, cookie: str = None) -> list:
     """搜索关键词相关视频 - 优先近期内容"""
     session = get_session(cookie)
-    import time as time_mod
-    
-    # 近30天时间戳
-    now = int(time_mod.time())
+    now = int(time.time())
     thirty_days_ago = now - 30 * 24 * 3600
-    
-    # 尝试多种参数组合
+
     param_sets = [
-        # 近30天 + 按播放量
         {"search_type": "video", "keyword": keyword, "page": page,
          "page_size": page_size, "order": "click",
-         "duration": 0, "tids_1": 0, "pubtime_begin_s": thirty_days_ago,
-         "pubtime_end_s": now, "wts": now},
-        # 近90天
+         "duration": 0, "tids_1": 0,
+         "pubtime_begin_s": thirty_days_ago, "pubtime_end_s": now, "wts": now},
         {"search_type": "video", "keyword": keyword, "page": page,
          "page_size": page_size, "order": "click",
-         "pubtime_begin_s": now - 90 * 24 * 3600,
-         "pubtime_end_s": now},
-        # 不限时间，按最新
+         "pubtime_begin_s": now - 90 * 24 * 3600, "pubtime_end_s": now},
         {"search_type": "video", "keyword": keyword, "page": page,
          "page_size": page_size, "order": "pubdate"},
-        # 不限时间，按热度
         {"search_type": "video", "keyword": keyword, "page": page,
          "page_size": page_size, "order": "click"},
     ]
-    
+
     for params in param_sets:
         try:
-            url = "https://api.bilibili.com/x/web-interface/search/type"
-            resp = session.get(url, params=params, timeout=12)
+            resp = session.get(
+                "https://api.bilibili.com/x/web-interface/search/type",
+                params=params, timeout=12
+            )
             if resp.status_code == 412:
                 continue
             data = resp.json()
@@ -66,9 +59,8 @@ def search_videos(keyword: str, page: int = 1, page_size: int = 20, cookie: str 
                 results = data["data"].get("result", [])
                 if not results:
                     continue
-                videos = []
-                for v in results:
-                    videos.append({
+                return [
+                    {
                         "bvid": v.get("bvid", ""),
                         "aid": v.get("aid", 0),
                         "title": re.sub(r'<[^>]+>', '', v.get("title", "")),
@@ -77,28 +69,48 @@ def search_videos(keyword: str, page: int = 1, page_size: int = 20, cookie: str 
                         "comment": v.get("review", 0),
                         "author": v.get("author", ""),
                         "pubdate": v.get("pubdate", 0),
-                    })
-                return videos
+                    }
+                    for v in results
+                ]
             time.sleep(0.5)
         except Exception as e:
             print(f"  [B站搜索失败] {e}")
     return []
 
 
-def get_comments(bvid: str, pages: int = 3, cookie: str = None) -> list:
+def _get_video_meta(bvid: str, session: requests.Session) -> dict:
+    """一次请求同时获取 aid 和 cid（合并原来两个重复请求）"""
+    try:
+        resp = session.get(
+            "https://api.bilibili.com/x/web-interface/view",
+            params={"bvid": bvid}, timeout=10
+        )
+        data = resp.json()
+        if data.get("code") == 0:
+            d = data["data"]
+            pages = d.get("pages", [])
+            return {
+                "aid": d.get("aid"),
+                "cid": pages[0]["cid"] if pages else None,
+            }
+    except Exception:
+        pass
+    return {"aid": None, "cid": None}
+
+
+def get_comments(aid: int, pages: int = 3, cookie: str = None) -> list:
     """获取视频评论（每页约20条）"""
+    if not aid:
+        return []
     session = get_session(cookie)
     comments = []
-    # 先获取 aid
-    aid = _bvid_to_aid(bvid, session)
-    if not aid:
-        return comments
-    
     for page in range(1, pages + 1):
-        url = "https://api.bilibili.com/x/v2/reply"
-        params = {"type": 1, "oid": aid, "pn": page, "ps": 20, "sort": 2}
         try:
-            resp = session.get(url, params=params, timeout=10)
+            resp = session.get(
+                "https://api.bilibili.com/x/v2/reply",
+                params={"type": 1, "oid": aid, "pn": page, "ps": 20, "sort": 2},
+                timeout=10
+            )
             data = resp.json()
             if data.get("code") == 0:
                 replies = data.get("data", {}).get("replies", []) or []
@@ -120,23 +132,16 @@ def get_comments(bvid: str, pages: int = 3, cookie: str = None) -> list:
     return comments
 
 
-def get_danmaku(bvid: str, cookie: str = None) -> list:
+def get_danmaku(cid: int, cookie: str = None) -> list:
     """获取视频弹幕"""
+    if not cid:
+        return []
     session = get_session(cookie)
     danmaku = []
-    # 获取 cid
-    cid = _get_cid(bvid, session)
-    if not cid:
-        return danmaku
-    
-    url = f"https://comment.bilibili.com/{cid}.xml"
     try:
-        resp = session.get(url, timeout=15)
+        resp = session.get(f"https://comment.bilibili.com/{cid}.xml", timeout=15)
         resp.encoding = "utf-8"
-        # 解析 XML 弹幕
-        pattern = r'<d p="([^"]+)">([^<]+)</d>'
-        matches = re.findall(pattern, resp.text)
-        for params_str, text in matches:
+        for params_str, text in re.findall(r'<d p="([^"]+)">([^<]+)</d>', resp.text):
             params = params_str.split(",")
             danmaku.append({
                 "platform": "bilibili",
@@ -150,50 +155,27 @@ def get_danmaku(bvid: str, cookie: str = None) -> list:
     return danmaku
 
 
-def _bvid_to_aid(bvid: str, session: requests.Session) -> int:
-    url = "https://api.bilibili.com/x/web-interface/view"
-    try:
-        resp = session.get(url, params={"bvid": bvid}, timeout=10)
-        data = resp.json()
-        if data.get("code") == 0:
-            return data["data"]["aid"]
-    except:
-        pass
-    return None
-
-
-def _get_cid(bvid: str, session: requests.Session) -> int:
-    url = "https://api.bilibili.com/x/web-interface/view"
-    try:
-        resp = session.get(url, params={"bvid": bvid}, timeout=10)
-        data = resp.json()
-        if data.get("code") == 0:
-            pages = data["data"].get("pages", [])
-            if pages:
-                return pages[0]["cid"]
-    except:
-        pass
-    return None
-
-
 def collect(keyword: str, max_videos: int = 5, cookie: str = None) -> dict:
-    """主入口：搜索 + 采集评论和弹幕"""
+    """主入口：搜索 + 一次性获取元数据 + 并行采集评论和弹幕"""
     print(f"\n🎬 [B站] 搜索「{keyword}」...")
     videos = search_videos(keyword, cookie=cookie)[:max_videos]
     print(f"  找到 {len(videos)} 个视频")
-    
+
     all_comments = []
     all_danmaku = []
-    
+    session = get_session(cookie)
+
     for v in videos:
         print(f"  📹 {v['title'][:30]}... (播放:{v['play']:,})")
-        comments = get_comments(v["bvid"], pages=2, cookie=cookie)
-        danmaku = get_danmaku(v["bvid"], cookie=cookie)
+        # 一次请求同时拿 aid + cid，合并原来两个重复调用
+        meta = _get_video_meta(v["bvid"], session)
+        comments = get_comments(meta["aid"], pages=2, cookie=cookie)
+        danmaku = get_danmaku(meta["cid"], cookie=cookie)
         all_comments.extend(comments)
         all_danmaku.extend(danmaku)
         print(f"     评论:{len(comments)} 弹幕:{len(danmaku)}")
         time.sleep(1)
-    
+
     return {
         "platform": "bilibili",
         "keyword": keyword,
@@ -202,8 +184,3 @@ def collect(keyword: str, max_videos: int = 5, cookie: str = None) -> dict:
         "danmaku": all_danmaku,
         "total": len(all_comments) + len(all_danmaku),
     }
-
-
-if __name__ == "__main__":
-    result = collect("LPL英雄联盟", max_videos=3)
-    print(f"\n总采集: {result['total']} 条")

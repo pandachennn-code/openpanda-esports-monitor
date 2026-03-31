@@ -1,6 +1,9 @@
 # 输出报告
 output/
 
+# 缓存数据库
+.cache/
+
 # Python 缓存
 __pycache__/
 *.pyc
